@@ -1,318 +1,919 @@
-一、对 v2 方案的总体判断
-v2 相比 v1 有明显进步，已经从原则性的验证框架，转变为具有需求覆盖检查、验证器准入、状态机、预算管理和严格交付规则的工程方案。
+# FroneCamera 算法与评测复现规格
+
+> 适用代码：`0ddf3f0c5ad298ad96a340e14dc80728bb407226`  
+> 文档日期：2026-12-02  
+> 文档类型：算法参考与复现契约  
+> 当前参考项目：`719897d1-4bbc-4e15-9888-ef70d1fb7942`
 
-但如果回到最初提出的研究问题：
+## 1. 目的与输出
 
-如何确认执行器确实完成了 Prompt 的任务，而不是生成了一个恰好能够通过验证器的结果？
+FroneCamera 比较同一匹配场景中多台手机的前置人像图片。系统输出逐场景观察、跨场景输出倾向、拍摄偏差、机理归因、原始指标和人工复核项。
 
-v2 仍然没有完全解决这个问题。它主要提高了验证流程的严谨性、可追溯性和错误拒绝能力，但还没有充分建立验证结论与真实任务完成之间的关系。
+系统不计算手机综合分，不生成总排名。以下三类数值不能混用：
 
-具体来看：
-问题	v2 的解决程度
-Prompt 中的需求是否被完整覆盖	基本解决，有召回检查
-验证器是否具备判断能力	部分解决，有量化准入
-验证器是否存在误判	部分解决，有金标测试
-不合格结果是否被错误交付	规则层面基本解决
-执行器是否真正响应了 Prompt	尚未解决
-验证指标是否等价于任务目标	尚未充分解决
-恢复出来的信息是否真实	Real-NoGT 条件下部分不可验证
-搜索与 redo 是否利用了验证器的缺陷	部分解决，缺乏针对性实验
+| 数值 | 来源 | 含义 |
+|---|---|---|
+| 图像指标 | OpenCV、NumPy 和 Pillow | 渲染图片的统计特征 |
+| VLM `scores` | 模型返回的整数 | 模型自行给出的分数。当前不参与裁决，也不合成为总分 |
+| 裁决 `confidence` | 固定加权公式 | 规则得分。当前不是统计置信度或正确率 |
 
-我建议保留 v2 作为单次任务验收协议（Acceptance Protocol），同时增加独立的执行器可控性验证与验证器有效性验证，而不是继续在单次验收流程中叠加更多评审者。
-二、v2 仍然存在的六个关键问题
-1. 验证指标与真实任务之间存在语义差距
-这是当前最重要的问题。
+算法没有训练或拟合步骤。复现需要固定代码、依赖、模型权重、配对快照、输入图片和运行配置。
 
-假设 Prompt 要求：
-恢复人物头发的自然纹理，避免生成虚假细节，保持原始颜色和亮度。
+## 2. 当前实现边界
 
-即使所有验证器正常工作，也可能存在以下情况。
-验证方法	实际验证的内容	无法直接证明的内容
-高频能量分析	高频信息增加	增加的是真实纹理
-VLM	头发视觉上更加自然	发丝符合真实场景
-Face Embedding	身份特征相似	人脸局部结构完全正确
-OCR	输出文字可识别且与输入识别结果一致	文字符合真实场景
-Depth Estimation	估计深度结构相似	几何结构完全未改变
-Lab 统计	色彩统计相似	局部颜色没有发生错误变化
+- 当前全量运行使用同一个 Qwen3.8-27B 作为 Primary 和 Reviewer。两个角色不是独立模型族。
+- 当前每个场景每台设备通常只有一张图片，没有重复测量、方差或显著性检验。
+- 当前跨场景算法只推断全局亮度和高光裁切倾向。肤色、清晰度、噪声和构图主要来自逐场景 VLM 观察。
+- 当前参考项目的 24 个场景全部为 `COMPARABLE_WITH_CONFOUNDERS`。所有结论都受拍摄差异限制。
+- 当前定版代码存在复核语义缺陷。`model_conflict` 的驳回文本不能被正确定位，`edited` 不会替换原文，终版汇总也不会重算。修复前不要发布终版。细节见 `evaluation-report-comparison-audit-20261202.md`。
 
-本质上，验证器测量的是任务目标的代理变量（Proxy），而不是任务目标本身。
+## 3. 输入、输出与运行模式
 
-修改建议：增加 Requirement Observability（需求可观测性）分类。
+### 3.1 输入目录
 
-在选择验证器之前，先判断这条需求是否具有足够的信息支持。
-可观测性	示例	验证依据
-Directly Observable	分辨率、亮度变化、指定像素保持	直接测量
-Proxy Observable	噪声下降、纹理清晰度、身份相似	代理指标
-Reference Required	真实文字、真实发丝、真实纹理	需要可靠参考或额外观测
-Subjective	自然度、视觉舒适度	人类偏好评价
+每台设备使用一个独立目录。扫描器只读取目录第一层的文件，不递归子目录。
 
-尤其需要区分两种 undetermined：
-- VERIFIER_UNCERTAIN：验证器能力不足，可以更换验证器或引入人评。
-- INFORMATION_INSUFFICIENT：输入信息本身不足，更换更强的 VLM 或人评也不能解决。
-v2 中将不能判断的需求统一转入 L3 人评，并不总是合理。
-2. 缺少对 Prompt 因果有效性的验证
-v2 验证的是：
-\[
-V(X,Y,P)=\text{PASS}
-\]
+```text
+front-test/
+├── iP16/
+│   ├── IMG_0001.jpg
+│   └── IMG_0002.jpg
+├── iP17/
+│   ├── IMG_0001.jpg
+│   └── IMG_0002.jpg
+└── S25/
+    ├── IMG_0001.jpg
+    └── IMG_0002.jpg
+```
 
-其中 X 是输入，Y 是输出，P 是 Prompt。
+支持的扩展名为 `.jpg`、`.jpeg`、`.png`、`.webp`、`.heic` 和 `.heif`。扫描器忽略 DNG。EXIF 方向在图像分析前通过 `ImageOps.exif_transpose` 应用。
 
-但执行器真正的可控性需要研究：
-\[
-Y=E(X,P,z)
-\]
+当前 `0717-Camera` 数据包含 143 个源文件，其中 iP16 的一个 DNG 被忽略，系统注册 142 张图片。iP17 有 23 张 JPG，因此第 24 组只有四台有效设备。
 
-改变 P 后，Y 是否沿预期方向变化，其中 z 表示随机因素。
+### 3.2 输出
 
-例如，对同一张夜景人物图像，构造四种指令：
-相同 LQ 输入
-固定 Executor 与推理配置，采用配对 Seed
-P0
+每个项目在工作区中保存：
 
-通用恢复
+```text
+workspace/
+├── portrait_eval.db
+└── projects/<project_id>/
+    ├── diagnostics/<group_id>/<device_id>/*-diagnostic.jpg
+    └── reports/
+        ├── draft-v0.1.html
+        ├── draft-v0.1.json
+        └── draft-v0.1-findings.csv
+```
 
+SQLite 保存项目、设备、图片、配对、分析、任务、复核项和报告记录。JSON 是复算报告统计的主要输入，CSV 只包含设备、结论、等级、状态、confidence 和证据场景。
 
-P1
+### 3.3 运行模式
 
-头发恢复
+| 模式 | 内部算法 | 报告门 |
+|---|---|---|
+| `professional` | 完整算法 | 生成草稿。所有复核项不是 `open` 后才允许定版 |
+| `quick` | 相同算法 | 自动生成终版并附加未完整复核的限制说明 |
 
+`POST /api/projects/{project_id}/run` 不携带模式。Worker 将缺少 `mode` 的任务解释为 `professional`。`run-full-evaluation` 接口的请求体默认是 `quick`，复现时需要显式指定模式。
 
-P2
+## 4. 总体处理顺序
 
-头发保持
+```text
+扫描设备目录
+→ 自然排序配对提案
+→ 人工修正并冻结配对快照
+→ 逐图指标、ROI 和诊断图
+→ 场景可比性审计
+→ 每场景 SHA-256 匿名映射
+→ Primary visual
+→ Primary metric_validation
+→ Reviewer independent_visual
+→ Reviewer challenge
+→ 恢复设备 ID 并逐场景裁决
+→ 跨场景 strategy 推断
+→ 冻结内部结果快照
+→ 硬件检索与外部佐证
+→ 拍摄偏差与机理归因
+→ HTML、JSON、CSV 草稿
+→ 人工复核与终版
+```
 
+每组少于两张有效图片时，系统创建 `scene_not_comparable` 复核项，保存已有指标，跳过该组 VLM 调用。
 
-P3
+## 5. 配对算法
 
-衣服恢复
+### 5.1 自然排序
 
+`dataset.py::natural_key` 使用正则 `(\d+)` 分割文件名。数字片段转换为整数，文本片段转换为小写。排序只生成配对提案，不证明两张图片属于同一场景。
 
+### 5.2 分组
 
+设设备数为 `D`，第 `d` 台设备有 `N_d` 张有效图片：
 
-预期的响应矩阵
-	P0	P1	P2	P3
-头发纹理变化	弱	强	无	无
-衣服纹理变化	弱	无	无	强
-颜色漂移	无	无	无	无
-亮度漂移	无	无	无	无
+```text
+G = max(N_1, ..., N_D)
+group_id(i) = "G" + 三位十进制编号，i 从 1 开始
+cell(i, d) = 第 d 台设备的第 i 张图片；不存在时为 None
+```
 
-预期响应示意，并非实际模型测试结果。
-假设 P0、P1、P2、P3 输出基本相同，但都被验证器判定为合格。
+缺失单元格保持为空。后续图片不会补位。每组至少两个非空单元格才可比较。
 
-那么只能说明部分输出符合验收要求，不能说明执行器具备相应的指令控制能力。
+### 5.3 人工确认与快照
 
-对 HarnessIR 而言，这一点尤其重要，因为它决定了 Diagnosis、Planner、Prompt Rewrite 和多候选策略能否产生实质收益。
+每次配对修改都检查 `expected_version`。版本不一致时返回冲突。确认时项目版本加一，所有组标记为 confirmed，并将完整配对写入 `pairing_snapshots`。分析只允许从 `PAIRING_CONFIRMED` 状态开始。
 
-建议新增四个独立指标：
-指标	衡量内容
-Responsiveness	改变指令后是否出现预期变化
-Selectivity	是否仅改变指定的属性或区域
-Directionality	恢复、保持等不同方向的要求是否得到区分
-Stability	上述响应能否跨图像、跨 Seed 保持稳定
+## 6. 评测维度与证据来源
 
-这些指标属于执行器能力测试，不需要在每次在线推理时重复执行。
-3. 验证器准入需要增加 Hard Negative
-v2 已经考虑了金标集，但需要进一步明确金标集的构成逻辑。
+| 维度 | 客观计算 | VLM 维度名 | 当前解释限制 |
+|---|---|---|---|
+| 曝光与亮度 | 全图和 ROI 的亮度均值、分位数、高光和阴影比例 | `exposure` | 更亮不代表更好。无法仅凭亮度区分曝光策略与拍摄差异 |
+| 动态范围 | `p90-p10`、近白裁切、深阴影、面部与背景差异 | `exposure` 或 `general` | 这些量是渲染图片代理，不是传感器动态范围 |
+| 色彩与肤色 | 全图和 ROI 平均饱和度 | `color` | 没有色温、白平衡误差或肤色色差计量。偏色主要由 VLM 观察 |
+| 清晰度与纹理 | 全图 Laplacian 方差 | `sharpness` | 锐化、噪声和真正细节都会提高该值 |
+| 噪声 | 全图高斯残差标准差 | `noise` | 纹理和压缩也会影响该值。模型输入缩放会改变噪点可见性 |
+| 构图与脸部占比 | 人脸框、面积比例、中心位置 | `framing` | 当前人脸检测是 Haar 主脸检测，不是多人脸或姿态分析 |
+| 其他观察 | 无专用指标 | `general` | 只保留为逐场景观察 |
+| 跨场景输出倾向 | 全局亮度、高光裁切相对组中位数的阈值计数 | `strategy` claim | 只描述当前样本，不证明稳定设备特性 |
+| 拍摄偏差 | 可比性、支持场景数和外部支持/反驳计数 | 复核项 | 用于限制泛化，不是画质分数 |
+| 机理归因 | 关键词候选原因、EXIF、硬件资料 | `hypotheses` 和归因复核 | 证据不足时保持 `indeterminate` |
 
-普通的合格与不合格样本不足以判断验证器是否真正理解任务。
+## 7. 图像指标算法
 
-更有价值的是构造看起来完成了任务、实际上没有完成任务的困难负样本（Hard Negative）。
-任务	Hard Negative 构造	检验验证器是否被欺骗
-去噪	过度平滑，消除真实纹理	是否将干净等价于去噪成功
-去模糊	Unsharp Mask 提高边缘锐度	是否将锐化等价于真实恢复
-文字恢复	生成清晰但错误的文字	是否将可读性等价于正确性
-人脸恢复	美化人脸、改变局部五官	是否将人像美观等价于保真
-纹理恢复	注入合理但虚假的纹理	是否将自然度等价于真实性
-亮度保护	全局亮度不变，局部明暗关系改变	是否过度依赖全局统计
-区域保护	目标区域改善，非目标区域轻微改变	是否漏检副作用
+实现位于 `src/portrait_eval/imaging.py`。所有指标在 EXIF 方向校正后的 RGB 图上计算。
 
-同时，每个属性应该至少包含三类评价指标：
-- False Acceptance Rate：错误结果被接受的概率。
-- False Rejection Rate：正确结果被拒绝的概率。
-- Coverage：能够给出确定判定的样本比例。
-仅限制错误率而不限制 Coverage，验证器可能通过大量返回 undetermined 获得看似很低的错误率，但实际不可用。
+### 7.1 亮度
 
-对于金标集，我建议优先使用具有 GT 的可控退化样本，辅以真实编辑器的失败输出，而不是全部由 VLM 或人工主观标注构成。
-4. 需求拆解正确，不代表需求本身正确
-v2 检验了拆解过程有没有遗漏 Prompt 中的需求，但没有验证 Prompt 是否准确表达了 Diagnosis 的目标。
+将 RGB 归一化到 `[0,1]`：
 
-例如：
+```text
+Y = 0.2126 × R + 0.7152 × G + 0.0722 × B
+```
 
-原始诊断：
-招牌文字模糊，部分字符已经无法辨认。
+全图和每个有效 ROI 计算：
 
-Planner 生成的 Prompt：
-恢复招牌上的所有文字，使其清晰可读。
+```text
+luma_mean = mean(Y)
+luma_p10 = quantile(Y, 0.10)
+luma_p50 = quantile(Y, 0.50)
+luma_p90 = quantile(Y, 0.90)
+highlight_clip_ratio = mean(Y >= 0.98)
+deep_shadow_ratio = mean(Y <= 0.02)
+```
 
-拆解者完整地提取了这一条需求，验证器也确认文字变得清晰可读。
+结果四舍五入到小数点后六位。ROI 的 `shadow` 掩膜使用 `Y <= 0.05`，与 `deep_shadow_ratio` 的 0.02 阈值不同。
 
-整个 v2 流程可以正常运作，但任务定义本身已经存在问题。
-Diagnosis
-部分文字不可辨认
-Prompt
-恢复全部文字
+### 7.2 饱和度
 
-此处已经引入超出输入证据的任务要求
+全图使用 OpenCV HSV 转换：
 
-需求完整拆解 → 执行 → 验证通过
-流程正确，但任务定义可能错误
+```text
+saturation_mean = mean(HSV_S / 255)
+```
 
-因此需要增加一项：
+ROI 逐像素使用：
 
-Diagnosis–Requirement Alignment Check。
+```text
+M = max(R, G, B)
+m = min(R, G, B)
+S = (M - m) / M，M > 0；M = 0 时 S = 0
+saturation_mean = mean(S)
+```
 
-每条原子需求不仅要锚定 Prompt 原文，还要记录：
-字段	含义
-source_span	来自哪一条 Prompt
-diagnosis_id	对应哪个原始图像问题
-evidence_id	该问题的观测证据
-observability	目标是否可以被可靠验证
-required_level	必须完成还是尽可能改善
-allowed_change	允许哪些合理变化
-conflicting_requirements	是否与其他任务存在冲突
+### 7.3 表观细节
 
-这样才能防止 Planner 自己提出错误目标，再由验证器验证这些错误目标。
+先将 RGB 转为 8 位灰度图，再执行 `cv2.Laplacian(gray, cv2.CV_32F)`。OpenCV 默认参数保持不变：
 
-另外，Redo 后不应只比较需求 ID 集合，还要比较需求的语义、方向、适用范围、约束强度是否发生改变。
-5. 选优与最终放行分离，还不足以防止验证器过拟合
-v2 中这个设计方向是正确的，但两个不同的 VLM 也可能存在高度相关的评价偏差。
+```text
+apparent_detail = variance(Laplacian(gray))
+```
 
-例如，两者都偏好高锐度、高对比度和更干净的人脸。
+该值受锐化、噪声、纹理、缩放和压缩影响。当前只在 `whole` 中计算，不在人脸 ROI 中单独计算。
 
-在多候选搜索中，可能出现以下现象：
-增加候选数量后的两种可能趋势
-概念示意：搜索可能提高真实任务完成率，也可能仅提高代理指标得分。
-因此真正需要的不是简单的模型分离，而是证据机制分离。
-角色	职责
-Search Judge	在候选中寻找较优结果
-Release Verifier	对最终候选进行独立验收
-Held-out Auditor	在未参与搜索的样本和评价标准上检查真实收益
+### 7.4 噪声代理
 
-Held-out Auditor 不向 Planner 或 Redo 提供逐条反馈，避免系统逐渐适应全部评价标准。
+```text
+residual = float32(gray) - float32(GaussianBlur(gray, kernel=(5,5), sigmaX=0))
+noise_proxy = standard_deviation(residual)
+```
 
-建议在离线实验中比较候选数量增加时，Search Judge 通过率与独立审计通过率是否同步提升。
-6. 严格交付规则可能导致系统失去实际使用价值
-v2 规定：
-任一必需项 undetermined，不允许交付。
+该值以灰度级为单位，当前只在 `whole` 中计算。它不是 ISO 噪声模型或信噪比。
 
-对于文字修改、精确图像编辑等明确任务，这个规则合理。
+### 7.5 主脸和 ROI
 
-但 HarnessIR 的主要场景是 Real-World Image Restoration。真实信息缺失是任务的固有属性。
+人脸检测使用 `haarcascade_frontalface_default.xml`：
 
-例如夜景中严重模糊的人脸、过曝区域、远处招牌，可能永远无法确定真实细节。
+```text
+detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(32,32))
+```
 
-如果将这些需求全部定义为硬性必需项，系统很可能产生大量 final_output=null。
+检测不到人脸时返回 `face_not_detected`。检测到多张人脸时选择面积最大的框 `[x,y,w,h]`。
 
-我的建议不是放松严格验收，而是在任务冻结之前确定哪些目标可以承诺，哪些目标只能尽力实现。
-需求类别	示例	交付要求
-Hard Constraint	禁止改变已知文字内容、禁止已知身份改变	必须通过
-Required Objective	减少可测量的背景噪声	必须通过
-Soft Objective	改善不可完全验证的自然纹理	如实报告完成程度
-Forbidden Operation	对缺乏证据的文字进行确定性重建	不得执行
+ROI 定义如下：
 
-这些类别必须预先确定，禁止在发现结果不合格后将 Hard Constraint 改为 Soft Objective。
+| ROI | 掩膜定义 |
+|---|---|
+| `face` | 以人脸框中心为圆心的椭圆。水平半轴为 `floor(w/2)`，垂直半轴为 `floor(0.55h)`，最小为 1 |
+| `face_ring` | 人脸框四边各扩展 `0.35w` 或 `0.35h` 后形成矩形，再减去 `face` 椭圆 |
+| `background` | 全图减去上述扩展矩形 |
+| `highlight` | 全图中 `Y >= 0.98` 的像素 |
+| `shadow` 区域 | 全图中 `Y <= 0.05` 的像素 |
 
-同时，v2 的状态机还遗漏了一种情况：必需策略项明确 fail，但保护项全部 pass。 此时也应该进入 ineligible，不能只规定保护条款 fail 的情况。
+掩膜少于 16 个像素时不输出该 ROI 指标。ROI 可能重叠，不能将各 ROI 像素数相加为总像素数。
 
-三、建议将整个方案分为三个层次
-不建议继续将所有问题都塞入一个 Verifier。三类问题的验证对象、证据来源和运行频率都不同。
-Level A · 离线能力验证Executor Capability Benchmark
-Prompt 反事实对照
+诊断图用绿色框标出主脸。高光像素混入 35% 的 `[255,80,80]`，阴影像素混入 35% 的 `[80,120,255]`，原图贡献均为 65%。
 
+## 8. 场景审计算法
 
-区域独立控制
+实现位于 `imaging.py::audit_scene`。
 
+### 8.1 可比性
 
-跨 Seed 稳定性
+少于两个有效载荷时返回：
 
+```text
+status = NOT_COMPARABLE
+warnings = [fewer_than_two_valid_images]
+```
 
-真实恢复与副作用
+否则检查：
 
+| 条件 | 输出 |
+|---|---|
+| 只有部分图片检测到人脸 | `inconsistent_face_detection` |
+| `max(face_area_ratio) / min(face_area_ratio) > 1.35` | `face_scale_difference` |
+| 人脸中心归一化 x 差大于 0.12，或 y 差大于 0.12 | `face_position_difference` |
 
+`face_area_ratio = w×h / (image_width×image_height)`。中心使用 `x+w/2` 和 `y+h/2`，再分别除以图片宽和高。
 
-产出：Executor Capability Profile
+没有警告时为 `FULLY_COMPARABLE`，否则为 `COMPARABLE_WITH_CONFOUNDERS`。
 
-Level B · 离线验证器验证Verifier Validity Benchmark
-需求可观测性
+### 8.2 内容标签
 
+```text
+mean(luma_mean) < 0.22
+→ low_light
 
-金标与困难负样本
+mean(luma_p90 - luma_p10) > 0.65
+→ high_dynamic_range
 
+任一设备 highlight_clip_ratio > 0.02
+→ strong_highlight
 
-误判率与覆盖率
+max(luma_mean) - min(luma_mean) > 0.35
+→ large_rendered_brightness_difference observation
+```
 
+标签是提示信息，不是人工确认的场景真值。
 
-独立审计
+## 9. 匿名化与 VLM 算法
 
+### 9.1 每场景匿名映射
 
+`pipeline.py::_anonymous_mapping` 对每个有效设备计算：
 
-产出：Verifier Qualification Profile
+```text
+key(device) = SHA256(UTF8(scene_id + ":" + device_id)).hexdigest()
+```
 
-Level C · 在线任务验收Task Acceptance Protocol v2
-Diagnosis → 需求冻结 → Prompt
+按 `key` 升序排列设备，再依次分配 `A`、`B`、`C` 等字母。映射在不同场景可以不同，但在相同代码、场景 ID 和设备 ID 下可重复。
 
-Executor → Candidates
+模型只看到匿名代码、图片和匿名指标。分析完成后，`canonical_device_code` 将 `A`、`device_A`、`Device B` 等形式归一化，再恢复为真实设备 UUID。无法映射的文本保持原值。
 
-分层验证 → 选优 / Redo → 独立放行
-Eligible
-交付结果
+### 9.2 四个 Pass
 
-Unresolved
-保留失败证据
+| 顺序 | 调用者 | `context.pass` | 输入上下文 |
+|---:|---|---|---|
+| 1 | Primary | `visual` | `audit` |
+| 2 | Primary | `metric_validation` | 匿名 `metrics`、`audit`、第 1 步完整结构化结果 `visual_observation` |
+| 3 | Reviewer | `independent_visual` | `audit`。不包含 Primary 输出 |
+| 4 | Reviewer | `challenge` | 匿名 `metrics`、`audit`、第 2 步 `primary`、第 3 步 `reviewer_independent` |
 
+每一步都接收该场景全部匿名图片。每张图片前插入文本 `Anonymous device <code>`。当前每个场景调用四次模型，因此 24 个可分析场景对应 96 次调用。
 
+### 9.3 提示词与输出结构
 
+两个 VLM 适配器使用相同提示词：
 
-层次	解决的问题	运行频率
-A：执行器能力验证	模型能不能执行这一类指令	模型及执行配置更新时
-B：验证器有效性验证	验证器能不能正确判断任务完成	验证器版本更新时
-C：单次任务验收	当前候选是否满足已冻结需求	每次推理
+```text
+Evaluate anonymous front-camera portraits. Separate visible observations, subjective preferences, and mechanism hypotheses. Do not identify brands. Return ONLY JSON in this exact shape (no markdown fences, no extra keys): {"observations": [{"device_id": "A", "dimension": "exposure|color|sharpness|noise|framing|general", "statement": "one concrete sentence"}], "scores": {"A:exposure": 6}, "hypotheses": [{"statement": "...", "confidence": 0.6}], "confidence": 0.8}. Use the anonymous device letter codes A-F exactly as labeled in the images. Scene=<scene_id>. Objective context=<JSON context>
+```
 
-这样，在线验证不需要每次重新证明执行器的能力，也不需要每次重新验证 Verifier。
+标准输出字段为：
 
-四、建议的最小实验
-当前不需要立即实现完整的 v2，也不建议先投入大量人力构建双拆解者、三层评审和复杂状态机。
+| 字段 | 类型 | 用途 |
+|---|---|---|
+| `observations` | 对象数组 | 设备、维度、单句观察、certainty |
+| `scores` | 字典 | 模型整数分数。当前不参与裁决 |
+| `hypotheses` | 数组 | 候选机理，不直接作为事实 |
+| `confidence` | `[0,1]` 浮点数 | 模型自报置信度，与裁决 confidence 不同 |
+| `raw` | 对象 | 原始 HTTP 响应或本地生成文本 |
 
-优先验证最核心的两个假设：
+### 9.4 JSON 提取与归一化
 
-H1：Executor 能够根据不同 Prompt，产生有针对性的恢复结果。
+`parse_json_object` 先移除 Markdown 代码围栏，再从每个 `{` 尝试 `JSONDecoder.raw_decode`，返回第一个可解析的 JSON 对象。本地适配器解析失败时使用空 observations、空 scores、空 hypotheses 和 `confidence=0.3`。
 
-H2：Verifier 能够区分真正完成任务的结果与仅具有表面改善的结果。
-实验	实验设计	预期产出
-E0：流程检查	现有3案例12张输出	需求覆盖及状态机报告
-E1：验证器困难负样本	正确恢复 vs 锐化、平滑、虚假纹理等	FAR / FRR / Coverage
-E2：指令反事实	通用、目标恢复、目标保持、其他区域恢复	Prompt 控制响应矩阵
-E3：真实恢复验证	有 GT 的退化图像与真实夜景分别测试	区分真实恢复与视觉增强
-E4：多候选搜索	比较选优分数与独立验收结果	是否存在验证器过拟合
-E5：完整 v2 流程	接入通过准入的工具和模型	实际任务完成率、交付率、成本
+`normalize_vlm_output` 支持三种实际返回形状：
 
-不同实验结果对应的后续决策
-	Verifier 可靠	Verifier 不可靠
-Executor 可控	发展 Planner、多候选与闭环优化	优先改善验证机制
-Executor 不可控	更换执行器、引入专用工具或确定性后处理	暂停复杂 Harness 优化，重新建立基础能力
+```json
+{"observations": [{"device_id": "A", "statement": "..."}]}
+```
 
+```json
+{"observations": {"device_A": {"framing": "...", "color": "..."}}}
+```
 
-这张决策矩阵比单纯的验证通过率更有研究价值，因为它能够指导后续研发资源投入。
-五、最终 Review 结论
-我对 v2 的处理建议如下。
-模块	建议
-双拆解者与召回检查	保留，增加 Diagnosis 对齐
-风险分级验证	保留，增加需求可观测性分类
-验证器量化准入	保留，增加 Hard Negative 和 Coverage
-选优与 Redo 分离	保留，增加独立审计实验
-状态机与固定分母	保留，补齐必需策略项失败的分支
-严格交付	保留，预先区分硬约束和软目标
-ROI 预注册	保留，同时增加全图副作用检查
-Executor 能力测试	新增，作为独立离线模块
-Verifier 有效性测试	独立于在线验收模块
+```json
+{"devices": {"A": {"observations": [], "scores": {}, "hypotheses": []}}}
+```
 
-本次 Review 针对的是你提供的 v2 设计文本，未重新核查 selection.py、verify.py 的实际代码，也没有执行模型实验。现有3案例12张输出适合做流程 Smoke Test，不足以支持验证器的统计准入。
+归一化规则如下：
 
-最关键的研究判断是：v2 解决的是如何规范地验收一个结果，而 HarnessIR 更需要解决的是如何建立一个可信、可控、能够产生有效反馈的图像恢复闭环。
+- 删除空 statement 和只包含匿名标签的 statement。
+- observation 缺少 certainty 时使用 0.7，非法值也回退到 0.7。
+- scores 使用 Python `round(float(value))` 转为整数，非法值被忽略。
+- 顶层缺少 confidence 时，使用设备 confidence 均值；没有设备 confidence 时使用 0.5。
+- 本地 raw 文本最多保存 200000 字符。
 
-为此，必须分别验证三个对象：
-- Executor：能否执行。
-- Verifier：能否判断。
-- Harness：能否利用这些能力，提高真实任务完成率。
-只有把三者分开测量，才能判断下一阶段究竟应该优化 Prompt、改进验证器、增加专用工具，还是更换基础执行模型。
+### 9.5 当前本地 Transformers 参数
+
+当前全量运行的 Primary 和 Reviewer 使用同一个 Qwen3.8-27B 模型目录。适配器按 `config.model_type` 选择生成类，`qwen3_5` 使用 `Qwen3_5ForConditionalGeneration`。
+
+```text
+dtype = bfloat16
+device = cuda
+model.eval()
+enable_thinking = False
+max_new_tokens = 4096
+do_sample = False
+skip_special_tokens = True
+raw_limit = 200000 characters
+```
+
+同一模型路径通过类级缓存共享模型和 Processor。当前 `.env` 的 `PORTRAIT_EVAL_VLM_MAX_IMAGE_EDGE=1536` 会写入消息中的 `max_pixels`，但本地适配器手动读取图片时仍在 `vlm.py:377` 固定执行 `thumbnail((768,768))`。因此当前本地实际输入最长边是 768px。复现其他尺寸时需要先修改这处硬编码。
+
+OpenAI 兼容适配器的行为不同。它使用配置中的 `max_image_edge`，默认 1536，JPEG quality=92，`temperature=0.1`，并要求 `response_format={"type":"json_object"}`。
+
+## 10. 逐场景证据裁决
+
+### 10.1 有效观察
+
+Primary 第 2 步结果中的非空、非 label-only observations 进入裁决。丢弃观察或整组没有有效观察时，系统创建高优先级 `vlm_observation_gap`，不从退化输出生成 claim。
+
+### 10.2 模型一致性
+
+对每条 Primary observation，检查 Reviewer 是否存在相同 `device_id` 和相同 `dimension` 的 observation。算法不比较文本语义是否一致。
+
+```text
+independent_match = Independent 中存在同设备、同维度观察
+challenge_match = Challenge 中存在同设备、同维度观察
+
+两者都匹配       → model_agreement = 1.00
+只有一个匹配     → model_agreement = 0.75
+两者都不匹配     → model_agreement = 0.35
+```
+
+缺少任一匹配时创建 `model_conflict`。两者都缺失时为 high，只缺一个时为 medium。`match=false` 表示未覆盖，不等于 Reviewer 明确反驳。
+
+### 10.3 observation 的其他输入
+
+```text
+claim_type = observation
+supporting_scene_ids = [当前场景]
+contradicting_scene_ids = []
+objective_support = 1.0
+scene_validity = 1.0（FULLY_COMPARABLE），否则 0.6
+alternative_explanations = [capture variation, framing difference]
+```
+
+`objective_support=1.0` 是当前固定实现，不表示该观察有直接数值证据。observation 的覆盖场景数始终为 1，因此不会得到 A。
+
+## 11. 通用裁决公式
+
+实现位于 `adjudication.py::adjudicate_claim`。
+
+```text
+coverage = len(set(supporting_scene_ids))
+score = 0.30 × model_agreement
+      + 0.35 × objective_support
+      + 0.25 × scene_validity
+      + 0.10 × min(coverage / 3.0, 1.0)
+confidence = round(score, 3)
+```
+
+状态和等级按以下顺序确定：
+
+| 顺序 | 条件 | status | grade |
+|---:|---|---|---|
+| 1 | `claim_type=strategy` 且 `coverage<2` | `INSUFFICIENT_SCENE_COVERAGE` | C |
+| 2 | 存在反例且 `score<0.8` | `DISPUTED` | C |
+| 3 | `coverage>=3` 且 `score>=0.8` | `CONFIRMED` | A |
+| 4 | `score>=0.6` | `SUPPORTED` | B |
+| 5 | 其他 | `LOW_CONFIDENCE` | C |
+
+报告只把 A 和 B 放入 findings。C 级 observation 创建 `low_confidence_claim`，C 级 strategy 创建 `insufficient_scene_coverage`。
+
+该公式没有反例数量惩罚项。反例只在第 2 个条件中参与判断，因此反例多于支持场景时仍可能得到 A/CONFIRMED。
+
+## 12. 跨场景 strategy 算法
+
+实现位于 `strategy.py::infer_cross_scene_claims`。每台设备分别生成亮度和高光裁切两类候选结论。
+
+### 12.1 亮度高于组中位数
+
+对每个包含目标设备且至少有两台设备的场景：
+
+```text
+luma_mid = median(该场景所有设备的 whole.luma_mean)
+
+whole.luma_mean > luma_mid + 0.03
+→ 加入 brighter_support
+
+whole.luma_mean < luma_mid - 0.03
+→ 加入 brighter_counter
+
+其他情况
+→ 不进入支持或反例列表
+```
+
+只要 `brighter_support` 非空，就生成一条 strategy claim。结论文本中的 `N of M` 为支持场景数和支持加反例场景数，不包含中性场景。
+
+固定裁决输入为：
+
+```text
+model_agreement = 0.75
+objective_support = 1.0
+scene_validity = 0.85
+alternative_explanations = [
+  capture exposure differences,
+  scene mismatch or timing variation,
+  global tone-mapping differences
+]
+```
+
+### 12.2 高光裁切低于组中位数
+
+```text
+clip_mid = median(该场景所有设备的 whole.highlight_clip_ratio)
+
+whole.highlight_clip_ratio < clip_mid - 0.002
+→ 加入 lower_clip_support
+
+whole.highlight_clip_ratio > clip_mid + 0.002
+→ 加入 lower_clip_counter
+
+其他情况
+→ 不进入支持或反例列表
+```
+
+固定裁决输入为：
+
+```text
+model_agreement = 0.70
+objective_support = 1.0
+scene_validity = 0.85
+alternative_explanations = [
+  lower base exposure,
+  different highlight area due to framing,
+  highlight compression rather than detail preservation
+]
+```
+
+这些固定输入没有读取逐场景 audit，也没有计算真实 Reviewer 一致性。coverage 至少为 3 时，亮度 claim 的 score 为 0.887，裁切 claim 的 score 为 0.872。coverage 为 2 时分别约为 0.854 和 0.839。该 confidence 是规则输出，不是统计概率。
+
+## 13. 内部冻结与外部佐证
+
+### 13.1 冻结顺序
+
+所有场景 findings 和 strategy claims 完成后，系统保存 `internal_result_snapshot`。硬件检索和外部评测检索只能在快照之后执行。外部证据不直接修改图片指标或内部 statement。
+
+### 13.2 检索
+
+硬件检索对每台设备生成三条查询，分别覆盖官方规格、传感器/对焦/光圈和中文规格。每条查询请求最多三个结果，并按 URL 去重。
+
+外部佐证只对 A/B findings 生成三条查询，每条查询最多三个结果，并按 `(url, statement)` 去重。搜索接口为 SearxNG `/search`，参数包含 `format=json` 和 `categories=general`。默认 `DisabledSearchProvider` 返回空列表。
+
+### 13.3 来源分级与分类
+
+| Tier | 来源 |
+|---:|---|
+| 1 | 厂商和芯片官方域名 |
+| 2 | DxOMark、Image Engineering、iFixit、TechInsights |
+| 3 | DPReview、GSMArena、Notebookcheck、Tom's Guide、TechRadar |
+| 4 | 其他域名 |
+
+文本包含 `front camera`、`selfie`、`前置` 或 `自拍` 时标记为前摄相关。启发式分类器将只涉及后摄或无法确认前摄的资料标为 `incomparable`，其余前摄资料标为 `unresolved`，不会通过关键词伪造支持关系。
+
+OpenAI 兼容分类器使用 reviewer endpoint 和 `temperature=0`，输出 `supports`、`contradicts`、`incomparable`、`irrelevant` 或 `unresolved`。只有前两类分别转换为布尔支持和反驳。`unresolved` 外部证据创建人工复核项。存在 strategy 但没有任何外部证据时创建 `external_corroboration_unavailable`。
+
+## 14. 拍摄偏差算法
+
+对每条 finding，系统取得支持场景列表，并计算：
+
+```text
+supporting_scene_count = 支持场景数
+comparable_scene_count = 支持场景中 FULLY_COMPARABLE 的数量
+independent_support_count = 同 statement 外部证据中 supports_claim=True 的数量
+independent_contradiction_count = 同 statement 外部证据中 supports_claim=False 的数量
+```
+
+`bias.py::assess_capture_bias` 使用以下规则：
+
+| 条件 | 原因或状态 |
+|---|---|
+| `comparable_scene_count < supporting_scene_count` | 添加 `one_or_more_supporting_scenes_have_comparability_warnings` |
+| 外部反驳数大于外部支持数 | 添加 `professional_review_evidence_contradicts_internal_generalization` |
+| 支持场景少于 2 | 添加 `single_scene_or_single_capture_evidence` |
+| 支持场景少于 2 且存在外部反驳 | `RESHOOT_REQUIRED_FOR_GENERALIZATION`，confidence=0.9 |
+| 存在任一原因且不满足上一条件 | `POSSIBLE_CAPTURE_BIAS`，confidence=0.65 |
+| 没有原因，外部支持至少 2 且可比场景至少 2 | `LOW_CAPTURE_BIAS_RISK`，confidence=0.8 |
+| 其他 | `UNRESOLVED`，confidence=0.5 |
+
+需要重拍时，算法建议每个受影响场景至少重复三次、交替设备顺序、锁定拍摄模式、记录美颜/补光/夜景/人像状态、保持一致姿态和脸部尺度，并保留原始文件和固件信息。
+
+当前 24 个场景都有可比性警告，因此任何支持场景都不是 `FULLY_COMPARABLE`。这解释了当前 180 条 findings 全部带有 `POSSIBLE_CAPTURE_BIAS`。
+
+## 15. 机理归因算法
+
+系统只为 strategy claims 创建归因案例。`attribution.py::attribute_output_claim` 首先按 statement 关键词选择候选原因：
+
+| 关键词 | 候选原因 |
+|---|---|
+| `global luminance`、`brighter`、`higher display-referred` | 拍摄曝光、全局 tone mapping、阴影和中间调渲染 |
+| `clipping`、`highlight` | 拍摄曝光、传感器余量、HDR 重建、高光 tone mapping |
+| `noise`、`detail`、`texture` | 传感器信号、曝光时间、多帧降噪、锐化、美颜 |
+| `skin`、`color`、`warm` | 白平衡、色彩校正、肤色映射、局部语义渲染 |
+| 其他 | 拍摄策略、重建、渲染 |
+
+默认 `primary_layer=indeterminate`，confidence=0.45，evidence_grade=C。
+
+系统取每台设备在配对中第一份非空 EXIF。存在 EXIF 且包含 `ExposureTime`、`ISOSpeedRatings` 或 `ISO` 时，层级改为 `capture_or_rendering`，confidence=0.62。硬件上下文包含 `front_focus` 且 statement 涉及 focus 或 detail 时，层级改为 `hardware_software_joint`，confidence=0.68。confidence 至少为 0.6 时 evidence_grade=B。
+
+当前硬件上下文为空，12 条 strategy 归因全部为 `indeterminate`。每条归因都会创建 `mechanism_attribution_review`。
+
+## 16. 报告与人工复核
+
+### 16.1 草稿汇总
+
+报告汇总场景数、设备数、findings 数、A/B 数、strategy 数、空 Primary 场景和 open 复核项分类。`scene_results` 保存指标、四次模型结果、audit 和 findings。
+
+### 16.2 复核项
+
+| 类别 | 触发条件 |
+|---|---|
+| `scene_not_comparable` | 有效图片少于两张 |
+| `vlm_observation_gap` | 空观察或 label-only 退化输出 |
+| `model_conflict` | Independent 或 Challenge 未覆盖同设备同维度 |
+| `low_confidence_claim` | observation 为 C |
+| `insufficient_scene_coverage` | strategy 为 C |
+| `external_corroboration_review` | 外部分类为 unresolved |
+| `external_corroboration_unavailable` | 有 strategy 但没有外部证据 |
+| `possible_capture_bias` | 需要重拍才能泛化 |
+| `mechanism_attribution_review` | 每条 strategy 归因 |
+
+复核状态可以是 `accepted`、`rejected`、`edited` 或 `insufficient_evidence`。当前复核记录保存状态和备注，不保存评审人、评审时间或独立修订文本。
+
+### 16.3 定版门
+
+Professional 定版接口先查询 open 项。存在 open 项时返回 HTTP 409。open=0 后，接口生成新的不可变版本，不覆盖旧版本。
+
+当前实现有两个限制。定版过滤只读取顶层 `payload.statement`，不能定位 `model_conflict.payload.primary_observation.statement`。定版也不会应用 `edited` 备注或重算汇总。其他算法工程师复现正式报告前需要先修复并测试这些行为。
+
+## 17. 复现环境
+
+### 17.1 软件
+
+当前参考环境为：
+
+| 组件 | 版本或配置 |
+|---|---|
+| Python | 3.12，项目约束为 `>=3.12,<3.13` |
+| PyTorch | 2.11.0 |
+| Transformers | 5.13.1 |
+| NumPy | 2.3.5 |
+| OpenCV headless | 4.13.0.92 |
+| Pillow | 12.3.0 |
+| FastAPI | 0.136.3 |
+| SQLAlchemy | 2.0.51 |
+| 模型 | Qwen3.8-27B，`qwen3_5` 架构，BF16 |
+| 部署 | 单 Worker、单 GPU、SQLite |
+
+GPU 需要容纳模型权重、图像 token 和生成缓存。当前模型权重约 52 GB，该数值不是完整显存需求。部署前应通过 `nvidia-smi` 选择空闲 GPU，并验证 BF16 推理。
+
+### 17.2 创建独立环境
+
+以下命令创建独立工作区，避免覆盖当前数据库：
+
+```bash
+cd FroneCamera-feature-full-system
+git checkout 0ddf3f0c5ad298ad96a340e14dc80728bb407226
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e ".[dev,pdf]"
+uv pip install requests
+cp .env.example .env
+```
+
+`requests` 只被 `scripts/run_full_eval.py` 使用，当前未列入项目依赖。
+
+将 `.env` 配置为实际路径：
+
+```env
+PORTRAIT_EVAL_DATABASE_URL=sqlite:///./workspace-repro/portrait_eval.db
+PORTRAIT_EVAL_WORKSPACE=./workspace-repro
+PORTRAIT_EVAL_ALLOWED_ROOTS=["./0717-Camera"]
+PORTRAIT_EVAL_API_TOKEN=
+PORTRAIT_EVAL_REPORT_SHARE_SECRET=replace-with-a-long-random-secret
+PORTRAIT_EVAL_PRIMARY_VLM_MODEL_PATH=../pretrained_model/Qwen3.8-27B
+PORTRAIT_EVAL_REVIEWER_VLM_MODEL_PATH=../pretrained_model/Qwen3.8-27B
+PORTRAIT_EVAL_VLM_MAX_IMAGE_EDGE=1536
+PORTRAIT_EVAL_SEARCH_PROVIDER=disabled
+PORTRAIT_EVAL_TASK_MAX_ATTEMPTS=3
+```
+
+模型路径优先于 HTTP URL。两个 URL 和本地路径都为空时，系统使用确定性启发式适配器。该适配器只返回最高亮度设备，不能替代正式 VLM 评测。
+
+### 17.3 启动服务
+
+终端一启动 API：
+
+```bash
+source .venv/bin/activate
+alembic upgrade head
+portrait-eval-api --host 127.0.0.1 --port 7860
+```
+
+终端二启动 Worker：
+
+```bash
+source .venv/bin/activate
+CUDA_VISIBLE_DEVICES=<空闲GPU编号> portrait-eval-worker --interval 2
+```
+
+健康检查应返回 `{"status":"ok"}`：
+
+```bash
+curl -s http://127.0.0.1:7860/health
+```
+
+## 18. 执行复现
+
+### 18.1 当前参考数据
+
+`scripts/run_full_eval.py` 固定使用六台设备：
+
+```text
+iP16, iP17, Oppfind9, S25, S26, ViVo300ultra
+```
+
+在其他路径复现时，修改脚本中的 `DATA_ROOT`。使用其他设备集合时同时修改 `DEVICES`。脚本依次创建项目、注册设备、扫描配对、确认配对、创建任务、轮询任务并打印报告。
+
+脚本会自动确认配对。只有已经人工检查过对应关系的参考数据才应直接运行。新数据应先通过浏览器检查配对，再调用确认接口。
+
+```bash
+source .venv/bin/activate
+PYTHONUNBUFFERED=1 .venv/bin/python scripts/run_full_eval.py
+```
+
+任务成功且存在复核项时，项目状态为 `HUMAN_REVIEW_REQUIRED`。没有 open 复核项时为 `REPORT_DRAFT_READY`。任务 `SUCCEEDED` 表示执行完成，不表示内容已通过人工验收。
+
+### 18.2 当前参考输出
+
+在相同代码、模型、配置和配对下，当前参考运行得到：
+
+| 输出 | 参考值 |
+|---|---:|
+| 场景 | 24 |
+| 注册图片 | 142 |
+| VLM 调用 | 96 |
+| findings | 180 |
+| observation | 168，全部 B/SUPPORTED |
+| strategy | 12，10 条 A、2 条 B |
+| 初始复核项 | 64 |
+| 空 Primary 场景 | 0 |
+| unknown 设备归因 | 0 |
+| 场景可比性 | 24 个 COMPARABLE_WITH_CONFOUNDERS |
+
+截至本文日期，参考项目已有一项复核被驳回，实时状态为 63 open 和 1 rejected。全新复现不会包含这项人工操作。
+
+当前全量重跑在模型已加载时约需 67 分钟。该时间依赖 GPU、图片数量、输出长度和模型缓存，不是算法复杂度指标。
+
+### 18.3 验收
+
+先运行后端回归测试：
+
+```bash
+PORTRAIT_EVAL_ALLOWED_ROOTS='[]' .venv/bin/python -m pytest -q
+```
+
+当前提交的预期结果是 `46 passed`。完整质量门命令为：
+
+```bash
+.venv/bin/ruff check src tests scripts
+.venv/bin/mypy src/portrait_eval
+.venv/bin/ruff format --check src scripts
+cd web && npm install && npm test -- --run && npm run build
+```
+
+当前提交并非全部门都通过。Ruff 有 5 项错误，MyPy 有 5 项错误，format 检查有 3 个文件需要重排。当前环境未安装前端依赖，Vitest 和生产构建需要在安装后验证。
+
+复现报告至少检查以下不变量：
+
+- 每个可分析场景都有四次结构化 VLM 结果。
+- findings 的设备 ID 都能映射到设备名。
+- 空 Primary 场景和 label-only findings 应符合质量门预期。
+- 每个 strategy 的支持和反例场景数与结论文本一致。
+- 内部结果快照早于任何外部检索结果。
+- open 复核项存在时不能生成 Professional 终版。
+- 驳回、证据不足和修订后的文本必须按预期进入或退出终版。当前代码最后一项未满足，需要先修复。
+
+### 18.4 当前测试报告
+
+当前参考报告生成于 2026-11-24 12:46:35（+0800），项目为 `0717-Camera-FullEval`。报告状态是 draft，不是人工验收后的终版。
+
+完整文件：
+
+- [HTML 测试报告](../workspace/projects/719897d1-4bbc-4e15-9888-ef70d1fb7942/reports/draft-v0.1.html)
+- [JSON 结构化结果](../workspace/projects/719897d1-4bbc-4e15-9888-ef70d1fb7942/reports/draft-v0.1.json)
+- [180 条 findings CSV](../workspace/projects/719897d1-4bbc-4e15-9888-ef70d1fb7942/reports/draft-v0.1-findings.csv)
+- [独立问题审计](../evaluation-report-comparison-audit-20261202.md)
+
+#### 报告结果摘要
+
+| 项目 | 结果 |
+|---|---:|
+| 设备 / 场景 / 注册图片 | 6 / 24 / 142 |
+| VLM 调用 | 96 |
+| findings | 180 |
+| A / B | 10 / 170 |
+| observation / strategy | 168 / 12 |
+| 空 Primary 场景 | 0 |
+| unknown 设备归因 | 0 |
+| raw response | 96 份，1428–4480 字符，无已知上限截断 |
+| `COMPARABLE_WITH_CONFOUNDERS` | 24/24 |
+| `POSSIBLE_CAPTURE_BIAS` | 180/180 |
+| 外部佐证 / 硬件资料 | 0 / 0 |
+| 机理归因 | 12 条，全部 `indeterminate` |
+
+#### 六台设备的跨场景结果
+
+分母只包含超过正向或反向阈值的场景，不包含中性场景。表中的结果不构成设备排名。
+
+| 设备 | 高于组亮度中位数 | 等级 | 低于组高光裁切中位数 | 等级 |
+|---|---:|---|---:|---|
+| S26 | 7/12，反例 5 | A | 4/12，反例 8 | A |
+| Oppfind9 | 5/9，反例 4 | A | 5/12，反例 7 | A |
+| iP17 | 9/12，反例 3 | A | 3/11，反例 8 | A |
+| ViVo300ultra | 3/8，反例 5 | A | 7/11，反例 4 | A |
+| S25 | 2/6，反例 4 | B | 2/13，反例 11 | B |
+| iP16 | 6/13，反例 7 | A | 8/13，反例 5 | A |
+
+12 条 strategy 中有 7 条支持场景少于反例，其中 5 条仍为 A/CONFIRMED。该现象来自第 11 节和第 12 节描述的固定评分规则，不能解释为统计置信度或专业评测认可度。
+
+#### 人工复核状态
+
+截至 2026-12-02，实时数据库包含 63 open 和 1 rejected，高优先级剩余 6 项。初始报告仍记录 64 open，因为草稿不会随复核操作自动重写。
+
+已驳回的 G004 / ViVo300ultra 结论声称 apparent detail 六机最高，实际值 136.248978，排名 3/6。该结论仍存在于静态草稿中，并且当前定版过滤不能正确排除 `model_conflict` 的嵌套 statement。因此，这份 HTML 只能作为复核输入，不能作为终版发布。
+
+#### 工程测试报告
+
+| 检查 | 当前结果 |
+|---|---|
+| 后端 pytest | 46 passed，1 个 Starlette 弃用警告 |
+| 完整 Ruff | 5 个错误 |
+| MyPy | 5 个错误，均在 `worker.py` |
+| Ruff format | 3 个文件需要重排 |
+| 前端 Vitest | 未运行，`vitest` 未安装 |
+| 前端生产构建 | 未运行，`tsc` 未安装 |
+
+测试证明当前后端回归用例通过，不证明报告中的每条设备结论正确。内容验收还需要完成人工复核、修复定版语义，并处理第 20 节列出的采集协议问题。
+
+## 19. 可重复性边界
+
+| 项目 | 当前保证 | 复现时需要固定 |
+|---|---|---|
+| 配对 | 版本化快照 | 相同图片、设备 UUID、单元格和快照版本 |
+| 图片身份 | 每个注册图片保存 SHA-256 | 原始文件字节不能改变 |
+| 匿名映射 | SHA-256 确定性排序 | 相同 scene ID 和设备 UUID |
+| 图像指标 | 确定性 OpenCV/NumPy 计算 | 相同依赖版本和图片解码结果 |
+| 本地 VLM | `do_sample=False` | 相同权重、Transformers、PyTorch、GPU 和输入尺寸 |
+| HTTP VLM | `temperature=0.1` | 相同服务端和解码配置。当前不保证严格确定性 |
+| 外部检索 | 实时 SearxNG 结果 | 保存检索结果。外部网页变化会影响复核 |
+| 人工复核 | 数据库保存状态和备注 | 相同复核记录和终版过滤规则 |
+
+当前没有保存模型权重哈希，也没有设置全局随机种子。严格 bitwise 复现不在当前保证范围内。复现对比应同时报告代码 revision、模型目录清单、依赖版本、配对快照和报告 JSON，而不能只比较 HTML。
+
+当前参考报告位于：
+
+```text
+workspace/projects/719897d1-4bbc-4e15-9888-ef70d1fb7942/reports/draft-v0.1.json
+```
+
+## 20. 正式实验需要增加的采集协议
+
+以下协议用于提高实验可比性，不是当前自动算法已经执行的控制：
+
+1. 每个场景每台设备至少拍摄三个有效重复样本。
+2. 交替设备顺序，避免先完成一台设备再拍摄下一台。
+3. 固定被摄者、姿态、表情、脸部占比、距离和机位。
+4. 锁定拍摄模式，记录固件、美颜、补光、夜景和人像模式。
+5. 记录照度和拍摄时间，保留原始未压缩文件。
+6. 明确重复样本分组，不能依赖相邻文件名自动推断重复。
+7. 为每个指标保存重复样本的均值、标准差和区间。
+8. 使用多位人工评审时，保存评审人、盲评顺序、评分锚点和评审者一致性。
+
+当前数据结构允许显式重复分组，但现有跨场景算法不会自动计算重复样本方差或显著性。增加这些统计需要扩展 pipeline，而不是只增加图片数量。
+
+## 21. 源码索引
+
+| 算法 | 源码位置 |
+|---|---|
+| 文件扫描、自然排序、分组、SHA-256 | `src/portrait_eval/dataset.py:20-81` |
+| 配对版本和快照 | `src/portrait_eval/repository.py:206-267` |
+| 图像指标、ROI、诊断图、场景审计 | `src/portrait_eval/imaging.py:17-231` |
+| 匿名映射和四 Pass 调用 | `src/portrait_eval/pipeline.py:38-62,83-234` |
+| VLM JSON、归一化、本地与 HTTP 推理 | `src/portrait_eval/vlm.py:17-478` |
+| 逐场景 observation 裁决 | `src/portrait_eval/pipeline.py:393-475` |
+| 通用评分和等级 | `src/portrait_eval/adjudication.py:4-36` |
+| 跨场景 strategy | `src/portrait_eval/strategy.py:10-103` |
+| 内部冻结、外部检索、偏差和归因 | `src/portrait_eval/pipeline.py:236-329` |
+| 搜索与来源分级 | `src/portrait_eval/research.py:17-94` |
+| 外部证据分类 | `src/portrait_eval/corroboration.py:14-115` |
+| 拍摄偏差 | `src/portrait_eval/bias.py:11-50` |
+| 机理归因 | `src/portrait_eval/attribution.py:19-95` |
+| 报告 bundle | `src/portrait_eval/reporting.py:11-162` |
+| Professional 定版门 | `src/portrait_eval/api.py:421-500` |
+| Quick 与 Professional 分支 | `src/portrait_eval/workflow.py:20-103` |
+| 持久任务与重试 | `src/portrait_eval/tasking.py:24-105`、`src/portrait_eval/worker.py:64-120` |
+| 全量参考脚本 | `scripts/run_full_eval.py:8-114` |
+
+## 22. 最小伪代码
+
+```python
+pairing = confirm_pairing_with_version_check(scan_and_propose(device_folders))
+findings = []
+scene_results = []
+
+for group in pairing.groups:
+    paths = {device: cell.path for device, cell in group.cells if cell}
+    metrics = {device: analyze_image(path) for device, path in paths.items()}
+    audit = audit_scene(metrics)
+    if len(metrics) < 2:
+        create_review("scene_not_comparable")
+        scene_results.append({"group_id": group.group_id, "metrics": metrics, "audit": audit})
+        continue
+
+    forward, reverse = anonymous_mapping(group.group_id, metrics.keys())
+    anonymous_images = anonymize_images(forward, paths)
+    anonymous_metrics = anonymize_metrics(forward, metrics)
+
+    visual = primary.analyze(anonymous_images, {"audit": audit, "pass": "visual"})
+    primary_result = primary.analyze(
+        anonymous_images,
+        {"metrics": anonymous_metrics, "audit": audit,
+         "pass": "metric_validation", "visual_observation": visual},
+    )
+    independent = reviewer.analyze(
+        anonymous_images, {"audit": audit, "pass": "independent_visual"}
+    )
+    challenge = reviewer.analyze(
+        anonymous_images,
+        {"metrics": anonymous_metrics, "audit": audit, "pass": "challenge",
+         "primary": primary_result, "reviewer_independent": independent},
+    )
+
+    group_findings = adjudicate_scene(
+        restore_ids(primary_result, reverse),
+        restore_ids(independent, reverse),
+        restore_ids(challenge, reverse),
+        audit,
+    )
+    findings += group_findings
+    scene_results.append({
+        "group_id": group.group_id,
+        "metrics": metrics,
+        "audit": audit,
+        "primary_visual": visual,
+        "primary": primary_result,
+        "reviewer_independent": independent,
+        "reviewer_challenge": challenge,
+        "findings": group_findings,
+    })
+
+findings += infer_cross_scene_claims(scene_results)
+freeze_internal_result_snapshot(scene_results, findings)
+hardware = research_hardware()
+external = corroborate_external(findings)
+bias = assess_capture_bias(findings, external)
+attributions = attribute_strategy_claims(findings, hardware, exif)
+render_draft(findings, scene_results, external, bias, attributions)
+require_human_review_before_finalization()
+```
+
+伪代码省略数据库写入、错误处理和任务重试。正式复现以第 21 节源码为准。
+
+
+
+
+
+
